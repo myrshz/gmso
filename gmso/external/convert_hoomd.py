@@ -184,7 +184,7 @@ def to_gsd_snapshot(
         snapshot, refs, rigid = to_gsd_snapshot(top)
 
     """
-    if int(hoomd_version[0]) < 4:
+    if has_hoomd and int(hoomd_version[0]) < 4:
         raise EngineIncompatibilityError(
             "GMSO is only compatible with HOOMD-blue >= 4.0"
         )
@@ -608,6 +608,10 @@ def _parse_particle_information(
 
     # --- Rigid body handling ---
     if has_rigid:
+        if not has_hoomd:
+            raise ImportError(
+                "HOOMD-blue is required to convert topologies with rigid bodies."
+            )
         rigid_ids = np.array(rigid_ids, dtype=np.int64)
 
         # Validate hierarchy: all rigid sites must precede non-rigid sites
@@ -713,7 +717,7 @@ def _parse_particle_information(
     charge_factor = charge_factor.to_value(u.elementary_charge)
 
     # --- Write snapshot ---
-    is_hoomd_snapshot = isinstance(snapshot, hoomd.Snapshot)
+    is_hoomd_snapshot = has_hoomd and isinstance(snapshot, hoomd.Snapshot)
     snapshot.particles.N = n_particles + n_rigid
     snapshot.particles.types = unique_types
 
@@ -777,7 +781,7 @@ def _parse_pairs_information(snapshot, top, site_indexMap, n_rigid=0):
             (site_indexMap[pair[0]] + n_rigid, site_indexMap[pair[1]] + n_rigid)
         )
 
-    if isinstance(snapshot, hoomd.Snapshot):
+    if has_hoomd and isinstance(snapshot, hoomd.Snapshot):
         snapshot.pairs.N = len(pairs)
         snapshot.pairs.group[:] = np.reshape(pairs, (-1, 2))
         snapshot.pairs.types = pair_types
@@ -835,7 +839,7 @@ def _parse_bond_information(snapshot, top, site_indexMap, n_rigid=0):
     type_to_id = {btype: i for i, btype in enumerate(unique_bond_types)}
     bond_typeids = [type_to_id[btype] for btype in bond_types]  # O(n)
 
-    if isinstance(snapshot, hoomd.Snapshot):
+    if has_hoomd and isinstance(snapshot, hoomd.Snapshot):
         snapshot.bonds.types = unique_bond_types
         snapshot.bonds.typeid[:] = bond_typeids
         snapshot.bonds.group[:] = bond_groups
@@ -888,7 +892,7 @@ def _parse_angle_information(snapshot, top, site_indexMap, n_rigid=0):
     type_to_id = {atype: i for i, atype in enumerate(unique_angle_types)}
     angle_typeids = [type_to_id[atype] for atype in angle_types]
 
-    if isinstance(snapshot, hoomd.Snapshot):
+    if has_hoomd and isinstance(snapshot, hoomd.Snapshot):
         snapshot.angles.types = unique_angle_types
         snapshot.angles.typeid[:] = angle_typeids
         snapshot.angles.group[:] = np.reshape(angle_groups, (-1, 3))
@@ -940,7 +944,7 @@ def _parse_dihedral_information(snapshot, top, site_indexMap, n_rigid=0):
     type_to_id = {dtype: i for i, dtype in enumerate(unique_dihedral_types)}
     dihedral_typeids = [type_to_id[dtype] for dtype in dihedral_types]
 
-    if isinstance(snapshot, hoomd.Snapshot):
+    if has_hoomd and isinstance(snapshot, hoomd.Snapshot):
         snapshot.dihedrals.types = unique_dihedral_types
         snapshot.dihedrals.typeid[:] = dihedral_typeids
         snapshot.dihedrals.group[:] = np.reshape(dihedral_groups, (-1, 4))
@@ -991,7 +995,7 @@ def _parse_improper_information(snapshot, top, site_indexMap, n_rigid=0):
     type_to_id = {itype: i for i, itype in enumerate(unique_improper_types)}
     improper_typeids = [type_to_id[itype] for itype in improper_types]
 
-    if isinstance(snapshot, hoomd.Snapshot):
+    if has_hoomd and isinstance(snapshot, hoomd.Snapshot):
         snapshot.impropers.types = unique_improper_types
         snapshot.impropers.typeid[0:] = improper_typeids
         snapshot.impropers.group[0:] = np.reshape(improper_groups, (-1, 4))
@@ -1031,6 +1035,7 @@ def _validate_compatibility(top):
     lennard_jones_0804_potential = templates["LennardJones0804Potential"]
     lennard_jones_1208_potential = templates["LennardJones1208Potential"]
     hoomd_buckingham_potential = templates["BuckinghamPotential"]
+    yukawa_potential = templates["YukawaPotential"]
     mie_potential = templates["MiePotential"]
     harmonic_bond_potential = templates["HarmonicBondPotential"]
     fene_bond_potential = templates["HOOMDFENEWCABondPotential"]
@@ -1047,6 +1052,7 @@ def _validate_compatibility(top):
         lennard_jones_0804_potential,
         lennard_jones_1208_potential,
         hoomd_buckingham_potential,
+        yukawa_potential,
         mie_potential,
         harmonic_bond_potential,
         fene_bond_potential,
@@ -1395,7 +1401,7 @@ def _set_rigid_body_pairs(force, top, atypes, r_cut):
     """Give a pair force no-force parameters for every rigid body center pair.
 
     A rigid body center is a particle type but not an interaction site, so no
-    expression parameterikappats pairs. Does nothing without rigid bodies.
+    expression parameterizes its pairs. Does nothing without rigid bodies.
     """
     rigid_names = {
         site.molecule.name
@@ -2303,3 +2309,103 @@ def _validate_base_units(base_units, top, auto_scale):
                 raise TypeError(
                     f"Base unit of {key} must be of type u.Unit or u.unyt_quantity."
                 )
+
+        missing = []
+        for base in ["energy", "mass", "length"]:
+            if base not in base_units:
+                missing.append(base)
+        if missing:
+            raise ValueError(f"base_units is not fully provided, missing {missing}")
+    else:
+        base_units = _infer_units(top)
+        for key in base_units:
+            if isinstance(base_units[key], u.Unit):
+                base_units[key] = 1 * base_units[key]
+        logger.warning(
+            "Neither base_units or auto_scale is provided, "
+            f"so default units of {base_units} are inferred."
+        )
+    # Add angle unit (since HOOMD will use radian across the board)
+    base_units["angle"] = 1 * u.radian
+    # add dimensionless handling
+    base_units["dimensionless"] = 1 * u.dimensionless
+
+    return base_units
+
+
+def _infer_units(top):
+    """Try to infer unit from topology."""
+    mass_unit = u.unyt_array([site.mass for site in top.sites]).units
+    length_unit = u.unyt_array([site.position for site in top.sites]).units
+
+    if length_unit == u.angstrom:
+        energy_unit = u.kcal / u.mol
+    elif length_unit == u.nm:
+        energy_unit = u.kJ / u.mol
+    else:
+        raise ValueError(f"Cannot infer energy unit from {length_unit}")
+
+    return {"length": length_unit, "energy": energy_unit, "mass": mass_unit}
+
+
+def _convert_single_param_units(
+    potential,
+    expected_units_dim,
+    base_units,
+):
+    """Convert parameters' units in the potential to that specified in the base_units."""
+    converted_params = {}
+    for parameter in potential.parameters:
+        unit_dim = expected_units_dim[parameter]
+        ind_units = re.sub("[^a-zA-Z]+", " ", unit_dim).split()
+        for unit in ind_units:
+            unit_dim = unit_dim.replace(
+                unit,
+                f"({base_units[unit].value!s} * {base_units[unit].units!s})",
+            )
+
+        converted_params[parameter] = potential.parameters[parameter].to(unit_dim)
+    potential.parameters = converted_params
+    return potential
+
+
+def _organize_generate_topology_molecule_info(top):
+    """Generate a dictionary of unique molecules by tag."""
+    moleculeDict = {}
+    indexMap = {}
+    uniqueMoleculeODict = OrderedDict()
+    last_molecule = None
+
+    def _safe_number(molecule):
+        """Treat molecule number -1 (unknown) as 0 (single instance)."""
+        return max(molecule.number, 0)
+
+    for molecule in top.unique_site_labels("molecule", name_only=False):
+        if molecule.name not in moleculeDict:
+            if last_molecule is not None:
+                uniqueMoleculeODict[molecule.name] = (
+                    uniqueMoleculeODict[last_molecule.name]
+                    + 1
+                    + _safe_number(last_molecule)
+                )
+            else:
+                uniqueMoleculeODict[molecule.name] = 0
+            moleculeDict[molecule.name] = []
+        moleculeDict[molecule.name].append([])
+        for site in top.iter_sites_and_virtual_sites(key="molecule", value=molecule):
+            moleculeDict[molecule.name][-1].append(site)
+        last_molecule = molecule
+
+    has_rigid = any(site.molecule.isrigid for site in top.sites)
+    if has_rigid:
+        running_index = 0
+        for molecule_name in uniqueMoleculeODict:
+            for sites_list in moleculeDict[molecule_name]:
+                for site in sites_list:
+                    indexMap[site] = running_index
+                    running_index += 1
+    else:
+        for idx, site in enumerate(itertools.chain(top.sites, top.virtual_sites)):
+            indexMap[site] = idx
+
+    return moleculeDict, indexMap, uniqueMoleculeODict
