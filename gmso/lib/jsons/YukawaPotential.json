@@ -1,5 +1,5 @@
 {
-	"name" : "YukawaPotential_1",
+	"name" : "YukawaPotential",
 	"expression" : "epsilon*(exp(-kappa*r)/r)",
 	"independent_variables" : "r",
 	"expected_parameters_dimensions" : {
