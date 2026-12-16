@@ -1395,7 +1395,7 @@ def _set_rigid_body_pairs(force, top, atypes, r_cut):
     """Give a pair force no-force parameters for every rigid body center pair.
 
     A rigid body center is a particle type but not an interaction site, so no
-    expression parameterizes its pairs. Does nothing without rigid bodies.
+    expression parameterikappats pairs. Does nothing without rigid bodies.
     """
     rigid_names = {
         site.molecule.name
@@ -1647,6 +1647,50 @@ def _parse_lj1208(
     return [lj1208]
 
 
+def _parse_yukawa(
+    top,
+    atypes,
+    combining_rule,
+    r_cut,
+    nlist,
+    scaling_factors,
+    explicit_pairs=None,
+    all_explicit_pairs=frozenset(),
+):
+    """Parse Yukawa forces."""
+    yukawa = hoomd.md.pair.Yukawa(nlist=nlist)
+    explicit_pairs = explicit_pairs or {}
+    other_expression_pairs = set(all_explicit_pairs) - set(explicit_pairs)
+    atypes_by_name = {atype.name: atype for atype in atypes}
+
+    # Yukawa parameters are not combined, so the atom types only give the
+    # pair of a type with itself.
+    cross_pairs = {
+        tuple(sorted(names)) for names in itertools.combinations(atypes_by_name, 2)
+    }
+    missing = sorted(cross_pairs - set(explicit_pairs) - other_expression_pairs)
+    if missing:
+        raise EngineIncompatibilityError(
+            f"Yukawa parameters are not combined, so the cross pairs {missing} "
+            f"in the topology {top} each need a Yukawa PairPotentialType."
+        )
+
+    diagonal_pairs = {(name, name) for name in atypes_by_name}
+    for type_name in sorted(
+            (diagonal_pairs | set(explicit_pairs)) - other_expression_pairs
+    ):
+        source = explicit_pairs.get(type_name) or atypes_by_name[type_name[0]]
+        yukawa.params[type_name] = {
+            key: source.parameters[key].value for key in ("epsilon", "kappa")
+        }
+        yukawa.r_cut[type_name] = r_cut
+
+    _warn_unscalable(top, scaling_factors, yukawa, "Yukawa")
+    _set_rigid_body_pairs(yukawa, top, atypes, r_cut)
+
+    return [yukawa]
+
+
 def _parse_mie(
     top,
     atypes,
@@ -1686,6 +1730,106 @@ def _parse_mie(
                 exponents[key] = values[0]
             sigma, epsilon = _mix_sigma_epsilon(pairs, combining_rule)
             parameters = {"epsilon": epsilon, "sigma": sigma, **exponents}
+        mie.params[type_name] = parameters
+        mie.r_cut[type_name] = r_cut
+
+    _warn_unscalable(top, scaling_factors, mie, "Mie")
+    _set_rigid_body_pairs(mie, top, atypes, r_cut)
+
+    return [mie]
+
+
+def _parse_bond_forces(
+    top,
+    potential_types,
+    potential_refs,
+    base_units,
+):
+    """Parse bond forces from topology.
+
+    Parameters
+    ----------
+    top : gmso.Topology
+        Topology object holding system information
+    potential_types : dict
+        Output from _validate_compatibility().
+    potential_refs : dict
+        Reference json potential from gmso.lib.potential_templates.
+    base_units : dict
+        The dictionary holding base units (mass, length, and energy)
+    """
+    unique_btypes = top.bond_types(filter_by=PotentialFilters.UNIQUE_NAME_CLASS)
+    groups = {}
+    for btype in unique_btypes:
+        group = potential_types[btype]
+        if group not in groups:
+            groups[group] = [btype]
+        else:
+            groups[group].append(btype)
+
+    for group, value in groups.items():
+        expected_units_dim = potential_refs[group]["expected_parameters_dimensions"]
+        groups[group] = convert_params_units(
+            value,
+            expected_units_dim,
+            base_units,
+        )
+
+    btype_group_map = {
+        "HarmonicBondPotential": {
+            "container": hoomd.md.bond.Harmonic,
+            "parser": _parse_harmonic_bond,
+        },
+        mie.params[type_name] = parameters
+        mie.r_cut[type_name] = r_cut
+
+    _warn_unscalable(top, scaling_factors, mie, "Mie")
+    _set_rigid_body_pairs(mie, top, atypes, r_cut)
+
+    return [mie]
+
+
+def _parse_bond_forces(
+    top,
+    potential_types,
+    potential_refs,
+    base_units,
+):
+    """Parse bond forces from topology.
+
+    Parameters
+    ----------
+    top : gmso.Topology
+        Topology object holding system information
+    potential_types : dict
+        Output from _validate_compatibility().
+    potential_refs : dict
+        Reference json potential from gmso.lib.potential_templates.
+    base_units : dict
+        The dictionary holding base units (mass, length, and energy)
+    """
+    unique_btypes = top.bond_types(filter_by=PotentialFilters.UNIQUE_NAME_CLASS)
+    groups = {}
+    for btype in unique_btypes:
+        group = potential_types[btype]
+        if group not in groups:
+            groups[group] = [btype]
+        else:
+            groups[group].append(btype)
+
+    for group, value in groups.items():
+        expected_units_dim = potential_refs[group]["expected_parameters_dimensions"]
+        groups[group] = convert_params_units(
+            value,
+            expected_units_dim,
+            base_units,
+        )
+
+    btype_group_map = {
+        "HarmonicBondPotential": {
+            "container": hoomd.md.bond.Harmonic,
+            "parser": _parse_harmonic_bond,
+        },
         mie.params[type_name] = parameters
         mie.r_cut[type_name] = r_cut
 
@@ -2259,103 +2403,3 @@ def _validate_base_units(base_units, top, auto_scale):
                 raise TypeError(
                     f"Base unit of {key} must be of type u.Unit or u.unyt_quantity."
                 )
-
-        missing = []
-        for base in ["energy", "mass", "length"]:
-            if base not in base_units:
-                missing.append(base)
-        if missing:
-            raise ValueError(f"base_units is not fully provided, missing {missing}")
-    else:
-        base_units = _infer_units(top)
-        for key in base_units:
-            if isinstance(base_units[key], u.Unit):
-                base_units[key] = 1 * base_units[key]
-        logger.warning(
-            "Neither base_units or auto_scale is provided, "
-            f"so default units of {base_units} are inferred."
-        )
-    # Add angle unit (since HOOMD will use radian across the board)
-    base_units["angle"] = 1 * u.radian
-    # add dimensionless handling
-    base_units["dimensionless"] = 1 * u.dimensionless
-
-    return base_units
-
-
-def _infer_units(top):
-    """Try to infer unit from topology."""
-    mass_unit = u.unyt_array([site.mass for site in top.sites]).units
-    length_unit = u.unyt_array([site.position for site in top.sites]).units
-
-    if length_unit == u.angstrom:
-        energy_unit = u.kcal / u.mol
-    elif length_unit == u.nm:
-        energy_unit = u.kJ / u.mol
-    else:
-        raise ValueError(f"Cannot infer energy unit from {length_unit}")
-
-    return {"length": length_unit, "energy": energy_unit, "mass": mass_unit}
-
-
-def _convert_single_param_units(
-    potential,
-    expected_units_dim,
-    base_units,
-):
-    """Convert parameters' units in the potential to that specified in the base_units."""
-    converted_params = {}
-    for parameter in potential.parameters:
-        unit_dim = expected_units_dim[parameter]
-        ind_units = re.sub("[^a-zA-Z]+", " ", unit_dim).split()
-        for unit in ind_units:
-            unit_dim = unit_dim.replace(
-                unit,
-                f"({base_units[unit].value!s} * {base_units[unit].units!s})",
-            )
-
-        converted_params[parameter] = potential.parameters[parameter].to(unit_dim)
-    potential.parameters = converted_params
-    return potential
-
-
-def _organize_generate_topology_molecule_info(top):
-    """Generate a dictionary of unique molecules by tag."""
-    moleculeDict = {}
-    indexMap = {}
-    uniqueMoleculeODict = OrderedDict()
-    last_molecule = None
-
-    def _safe_number(molecule):
-        """Treat molecule number -1 (unknown) as 0 (single instance)."""
-        return max(molecule.number, 0)
-
-    for molecule in top.unique_site_labels("molecule", name_only=False):
-        if molecule.name not in moleculeDict:
-            if last_molecule is not None:
-                uniqueMoleculeODict[molecule.name] = (
-                    uniqueMoleculeODict[last_molecule.name]
-                    + 1
-                    + _safe_number(last_molecule)
-                )
-            else:
-                uniqueMoleculeODict[molecule.name] = 0
-            moleculeDict[molecule.name] = []
-        moleculeDict[molecule.name].append([])
-        for site in top.iter_sites_and_virtual_sites(key="molecule", value=molecule):
-            moleculeDict[molecule.name][-1].append(site)
-        last_molecule = molecule
-
-    has_rigid = any(site.molecule.isrigid for site in top.sites)
-    if has_rigid:
-        running_index = 0
-        for molecule_name in uniqueMoleculeODict:
-            for sites_list in moleculeDict[molecule_name]:
-                for site in sites_list:
-                    indexMap[site] = running_index
-                    running_index += 1
-    else:
-        for idx, site in enumerate(itertools.chain(top.sites, top.virtual_sites)):
-            indexMap[site] = idx
-
-    return moleculeDict, indexMap, uniqueMoleculeODict
