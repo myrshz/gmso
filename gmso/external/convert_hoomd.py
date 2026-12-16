@@ -1144,6 +1144,7 @@ def _parse_nonbonded_forces(
         "LennardJones1208Potential": _parse_lj1208,
         "BuckinghamPotential": _parse_buckingham,
         "MiePotential": _parse_mie,
+        "YukawaPotential": _parse_yukawa,
     }
 
     # Use Topology scaling factor to determine exclusion
